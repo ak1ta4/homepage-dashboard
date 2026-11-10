@@ -271,7 +271,8 @@ def clean_data(d):
     ]
     todos = [
         {"id": s(t.get("id"), 40), "text": s(t.get("text"), 500), "done": bool(t.get("done")),
-         "created": int(t.get("created") or 0), "due": clean_due(t.get("due")), "notified": False}
+         "created": int(t.get("created") or 0), "due": clean_due(t.get("due")), "notified": False,
+         "doneAt": int(t.get("doneAt") or 0) if t.get("done") else 0}
         for t in d.get("todos", [])[:500]
         if isinstance(t, dict) and str(t.get("text", "")).strip()
     ]
@@ -291,6 +292,51 @@ def keep_notified(new, old):
     sent = {(t.get("id"), t.get("due")) for t in old.get("todos", []) if isinstance(t, dict) and t.get("notified")}
     for t in new["todos"]:
         t["notified"] = bool(t["due"]) and (t["id"], t["due"]) in sent
+
+
+# ---------- Completed tasks clear out the day after ----------
+# A task ticked off today stays visible (struck through) until midnight; from the next day on
+# it is gone, for every page that shares data.json. `doneAt` is when it was marked done.
+purged_ids = set()  # so a page still holding an old copy can't bring a cleared task back
+
+
+def stamp_done(new, old):
+    """Keeps the time each task was completed; a task just ticked gets the current time."""
+    prev = {t.get("id"): t.get("doneAt") for t in old.get("todos", []) if isinstance(t, dict) and t.get("done")}
+    now_ms = int(time.time() * 1000)
+    for t in new["todos"]:
+        if not t["done"]:
+            t["doneAt"] = 0
+        elif prev.get(t["id"]):
+            t["doneAt"] = int(prev[t["id"]])
+        elif not t.get("doneAt"):
+            t["doneAt"] = now_ms
+
+
+def purge_done(d):
+    """Drops tasks completed before today (local time). Returns True when anything changed."""
+    todos = d.get("todos")
+    if not isinstance(todos, list):
+        return False
+    today = datetime.now().date()
+    keep, changed = [], False
+    for t in todos:
+        if isinstance(t, dict) and t.get("done"):
+            if not t.get("doneAt"):  # ticked before this existed: counts as done today
+                t["doneAt"] = int(time.time() * 1000); changed = True
+            elif datetime.fromtimestamp(t["doneAt"] / 1000).date() < today:
+                purged_ids.add(t.get("id")); changed = True
+                continue
+        keep.append(t)
+    d["todos"] = keep
+    return changed
+
+
+def purge_loop_step():
+    with data_lock:
+        d = load_data()
+        if d and purge_done(d):
+            save_data(d)
 
 
 # ---------- Task reminders ----------
@@ -345,6 +391,7 @@ def check_reminders():
 def reminder_loop():
     while True:
         try:
+            purge_loop_step()
             check_reminders()
         except Exception as e:
             agent_log(f"reminder check failed: {e!r}")
@@ -928,7 +975,10 @@ class Handler(SimpleHTTPRequestHandler):
                 return self._json(200, dict(state))
         if self.path.startswith("/api/data"):
             with data_lock:
-                return self._json(200, load_data())
+                d = load_data()
+                if d and purge_done(d):
+                    save_data(d)
+                return self._json(200, d)
         if self.path.startswith("/api/config"):
             return self._json(200, load_config())
         if self.path.startswith("/api/keys"):
@@ -966,7 +1016,11 @@ class Handler(SimpleHTTPRequestHandler):
         except (ValueError, TypeError, AttributeError):
             return self.send_error(400)
         with data_lock:
-            keep_notified(d, load_data())
+            old = load_data()
+            keep_notified(d, old)
+            d["todos"] = [t for t in d["todos"] if t["id"] not in purged_ids]
+            stamp_done(d, old)
+            purge_done(d)
             save_data(d)
         return self._json(200, {"ok": True})
 

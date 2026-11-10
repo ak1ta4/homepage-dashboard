@@ -547,7 +547,12 @@
   // 1 s while the agent answers; back off to 5 s when it doesn't (e.g. on GitHub Pages).
   const poll = async () => {
     clearTimeout(poll.t);
+    // One request in flight at a time: a media button asking for a refresh while one is running
+    // used to start a second polling loop (and every click another), until sockets ran out.
+    if (poll.busy) { poll.again = true; return; }
+    poll.busy = true;
     if (DEMO) {
+      poll.busy = false;
       agentOk = true;
       renderStats(demoStats());
       renderAgentTag(); renderNetTag();
@@ -565,9 +570,11 @@
       agentOk = false;
       setText('cpu-name', '[Agent offline]');
     }
+    poll.busy = false;
     renderAgentTag();
     renderNetTag();
-    poll.t = setTimeout(poll, agentOk ? 1000 : 5000);
+    poll.t = setTimeout(poll, poll.again ? 50 : agentOk ? 1000 : 5000);
+    poll.again = false;
   };
 
   // ---------- Bookmarks + tasks (persisted by the agent in data.json, cached in localStorage) ----------
