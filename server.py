@@ -12,6 +12,7 @@ import os
 import platform
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -72,6 +73,8 @@ except ImportError as _e:  # pythonw shows nothing: leave a trace in %TEMP%\home
 
 PORT = int(os.environ.get("HOME_PORT", "47800"))
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+# Optional extra pages served under /<name>/ (e.g. the AKITA LAB wallpaper in ./akita-lab).
+EXTRA_DIRS = {"akita": os.path.join(os.path.dirname(os.path.abspath(__file__)), "akita-lab")}
 ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 EXT_SCHEMES = ("moz-extension://", "chrome-extension://")
 
@@ -379,6 +382,8 @@ def check_reminders():
         ok = all([show_popup("Task due", t["text"], i) for i, t in enumerate(due)])
     if not ok:
         return  # marked only once shown: the next pass tries again
+    for t in due:
+        emit(f"REMINDER // {t['text'].upper()}", "r")
     sent = {(t["id"], t["due"]) for t in due}
     with data_lock:
         d = load_data()
@@ -504,8 +509,79 @@ STATIC = {
 }
 
 
+QUIET_PROCS = {"system idle process", "idle", "system", "registry", "memory compression", "secure system"}
+
+
+_ntdll = ctypes.WinDLL("ntdll")
+_ntdll.NtQuerySystemInformation.argtypes = [ctypes.c_ulong, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+_ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+_snap = {"buf": ctypes.create_string_buffer(1 << 20), "prev": {}, "t": 0.0}
+
+
+def _process_snapshot():
+    """Every process in one system call: {(pid, created): (name, cpu_100ns, working_set)}.
+    psutil asks for each process separately and needs ~2 ms each for protected ones."""
+    ret = ctypes.c_ulong()
+    while True:
+        buf = _snap["buf"]
+        st = _ntdll.NtQuerySystemInformation(5, buf, len(buf), ctypes.byref(ret))  # SystemProcessInformation
+        if st & 0xFFFFFFFF != 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH: grow and retry
+            break
+        _snap["buf"] = ctypes.create_string_buffer(max(ret.value, len(buf)) * 2)
+    if st != 0:
+        raise OSError(f"NtQuerySystemInformation failed: {st & 0xFFFFFFFF:#x}")
+    mv, base, off, out = memoryview(buf), ctypes.addressof(buf), 0, {}
+    while True:
+        nxt, = struct.unpack_from("<I", mv, off)
+        created, user, kernel = struct.unpack_from("<qqq", mv, off + 32)
+        length, = struct.unpack_from("<H", mv, off + 56)
+        ptr, = struct.unpack_from("<Q", mv, off + 64)
+        pid, = struct.unpack_from("<Q", mv, off + 80)
+        ws, = struct.unpack_from("<Q", mv, off + 144)
+        name = ctypes.wstring_at(ptr, length // 2) if ptr and length else ""
+        out[(pid, created)] = (name, user + kernel, ws)
+        if not nxt:
+            return out
+        off += nxt
+
+
+def top_processes(n=12):
+    """Busiest programs by CPU (normalised to the whole machine), then memory."""
+    now, cores = time.time(), psutil.cpu_count() or 1
+    snap = _process_snapshot()
+    prev, span = _snap["prev"], max(now - _snap["t"], 1e-3) * 1e7 * cores
+    _snap["prev"], _snap["t"] = snap, now
+    merged = {}
+    for (pid, created), (name, cpu, ws) in snap.items():
+        if not name or name.lower() in QUIET_PROCS:
+            continue
+        name = name.removesuffix(".exe")
+        old = prev.get((pid, created))
+        m = merged.setdefault(name, {"name": name, "pid": pid, "cpu": 0.0, "mem": 0.0, "count": 0})
+        m["cpu"] += (cpu - old[1]) / span * 100 if old else 0.0
+        m["mem"] += ws / 2 ** 20
+        m["count"] += 1
+    top = sorted(merged.values(), key=lambda x: (-x["cpu"], -x["mem"]))[:n]
+    return [{**x, "cpu": round(max(0.0, x["cpu"]), 1), "mem": round(x["mem"])} for x in top]
+
+
+def volumes():
+    out = []
+    for p in psutil.disk_partitions():
+        if "cdrom" in p.opts or not p.fstype:
+            continue
+        try:
+            u = psutil.disk_usage(p.mountpoint)
+        except OSError:
+            continue
+        out.append({"name": p.device.rstrip("\\"), "used": u.used / GB, "total": u.total / GB})
+    return out
+
+
 def sample_loop():
     psutil.cpu_percent(interval=None)
+    psutil.cpu_percent(interval=None, percpu=True)
+    procs_top, disks = [], volumes()
     last = psutil.net_io_counters()
     last_t = time.time()
     tick = 0
@@ -524,10 +600,15 @@ def sample_loop():
         up = (net.bytes_sent - last.bytes_sent) / dt
         last, last_t = net, now
 
-        if tick % 3 == 0:
-            gpu_info = gpu()
+        if tick % 5 == 0:  # nvidia-smi is a whole process launch: temperature and VRAM can wait
+            gpu_info = gpu() or gpu_info  # a slow nvidia-smi keeps the last good reading
         if tick % 15 == 0:
             iface = primary_iface()
+        if tick % 3 == 0:
+            try:
+                procs_top = top_processes()
+            except Exception as ex:  # never let the process list take the whole sampler down
+                agent_log(f"top processes failed: {ex!r}")
         tick += 1
 
         if gpu_info and gpu_load:
@@ -536,20 +617,15 @@ def sample_loop():
                 gpu_info = {**gpu_info, "util": round(r[0]), "engine": r[1]}
 
         vm = psutil.virtual_memory()
-        disks = []
-        for p in psutil.disk_partitions():
-            if "cdrom" in p.opts or not p.fstype:
-                continue
-            try:
-                u = psutil.disk_usage(p.mountpoint)
-            except OSError:
-                continue
-            disks.append({"name": p.device.rstrip("\\"), "used": u.used / GB, "total": u.total / GB})
+        if tick % 10 == 1:  # volumes change slowly: no need to stat them every second
+            disks = volumes()
 
         with lock:
             state.update({
                 **STATIC,
                 "cpu": psutil.cpu_percent(interval=None),
+                "cores": psutil.cpu_percent(interval=None, percpu=True),
+                "top": procs_top,
                 "memUsed": vm.used / GB,
                 "memTotal": vm.total / GB,
                 "disks": disks,
@@ -561,6 +637,119 @@ def sample_loop():
                 "gpu": gpu_info,
                 "ts": now,
             })
+
+
+# ---------- System events (SYSLOG) ----------
+# Watches the whole machine, not just the dashboard: programs starting and closing, the window
+# in front, volumes mounted or ejected, network links, download bursts, CPU/RAM/GPU pressure,
+# media changes. Only program names are reported, never window titles or file names.
+sys_events, ev_lock, ev_seq = [], threading.Lock(), 0
+NOISY = ("svchost", "conhost", "runtimebroker", "backgroundtaskhost", "wmiprvse", "dllhost", "searchprotocolhost",
+         "searchfilterhost", "audiodg", "smartscreen", "sihost", "taskhostw", "ctfmon", "msedgewebview2", "crashpad",
+         "nvidia-smi", "powershell", "pwsh", "cmd", "python", "pythonw", "wudfhost", "fontdrvhost", "securityhealth",
+         "mpcmdrun", "msmpeng", "compattelrunner", "werfault", "sppsvc", "tiworker", "trustedinstaller", "usocoreworker",
+         "msiexec", "consent", "backgroundtransferhost", "applicationframehost", "systemsettings", "lsass", "csrss",
+         "smss", "wininit", "winlogon", "services", "spoolsv", "dashost", "wlanext", "dwm", "textinputhost", "git",
+         "bash", "sh", "node", "mintty", "ssh-agent", "gpg-agent", "rg", "cat", "sed", "grep", "curl", "timeout",
+         "sleep", "head", "tail", "ls", "find", "wc", "tr", "cut", "date", "env", "sort", "uniq", "xargs", "which", "tasklist", "where")
+
+
+def emit(text, lvl=""):
+    global ev_seq
+    with ev_lock:
+        ev_seq += 1
+        sys_events.append([ev_seq, round(time.time(), 1), lvl, text[:120]])
+        del sys_events[:-200]
+
+
+def _interesting(name):
+    n = name.lower().removesuffix(".exe")
+    return bool(n) and not n.startswith(NOISY) and n not in QUIET_PROCS
+
+
+def _foreground_exe():
+    try:
+        hwnd = _u32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = wintypes.DWORD()
+        _u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return psutil.Process(pid.value).name().removesuffix(".exe")
+    except (psutil.Error, OSError):
+        return ""
+
+
+def event_loop():
+    known = {}
+    for p in psutil.process_iter(["name"]):
+        known[p.pid] = p.info["name"] or ""
+    recent = {}
+    vols = {p.mountpoint for p in psutil.disk_partitions()}
+    links = {n: st.isup for n, st in psutil.net_if_stats().items()}
+    fg, hot, last_title, last_play, burst = _foreground_exe(), {}, None, None, False
+    emit(f"AGENT ONLINE // WATCHING {len(known)} PROCESSES", "c")
+    while True:
+        time.sleep(1)
+        now = time.time()
+        try:
+            cur = _foreground_exe()
+            if cur and cur != fg and _interesting(cur):
+                emit(f"FOCUS -> {cur.upper()}")
+            fg = cur or fg
+
+            pids = set(psutil.pids())
+            budget = 4
+            for pid in pids - known.keys():
+                try:
+                    name = psutil.Process(pid).name()
+                except psutil.Error:
+                    continue
+                known[pid] = name
+                if budget and _interesting(name) and now - recent.get(name, 0) > 20:
+                    emit(f"SPAWN {name.removesuffix('.exe').upper()} [PID {pid}]", "c"); recent[name] = now; budget -= 1
+            names_now = {known[p] for p in pids if p in known}
+            for pid in list(known.keys() - pids):
+                name = known.pop(pid)
+                if budget and _interesting(name) and name not in names_now and now - recent.get("x" + name, 0) > 20:
+                    emit(f"EXIT {name.removesuffix('.exe').upper()} [PID {pid}]"); recent["x" + name] = now; budget -= 1
+
+            slow = int(now) % 3 == 0  # volumes and links: every few seconds is plenty
+            v = {p.mountpoint for p in psutil.disk_partitions()} if slow else vols
+            for m in v - vols:
+                emit(f"VOLUME MOUNTED {m.rstrip(chr(92))}", "c")
+            for m in vols - v:
+                emit(f"VOLUME EJECTED {m.rstrip(chr(92))}", "r")
+            vols = v
+
+            for n, st in (psutil.net_if_stats().items() if slow else ()):
+                if n in links and st.isup != links[n] and not n.lower().startswith(("loopback", "vethernet")):
+                    emit(f"LINK {'UP' if st.isup else 'DOWN'} // {n.upper()}" + (f" {st.speed} MBPS" if st.isup and st.speed else ""), "" if st.isup else "r")
+                links[n] = st.isup
+
+            with lock:
+                snap = dict(state)
+            def once(key, cond, text, lvl="r", every=90):
+                if cond and now - hot.get(key, 0) > every:
+                    emit(text, lvl); hot[key] = now
+            once("cpu", snap.get("cpu", 0) > 90, f"CPU SATURATION // {round(snap.get('cpu', 0))}%")
+            mt = snap.get("memTotal") or 1
+            once("mem", snap.get("memUsed", 0) / mt > .9, f"MEMORY PRESSURE // {round(snap.get('memUsed', 0) / mt * 100)}%")
+            g = snap.get("gpu") or {}
+            once("gpu", g.get("temp", 0) >= 80, f"GPU THERMAL // {g.get('temp')}°C")
+            down = snap.get("down", 0)
+            if down > 5 * 2 ** 20 and not burst:
+                emit(f"NET BURST // {down / 2 ** 20:.1f} MB/S DOWN", "c"); burst = True
+            elif down < 2 ** 20:
+                burst = False
+            m = snap.get("media") or {}
+            title = m.get("title") or ""
+            if title and title != last_title and last_title is not None:
+                emit(f"MEDIA -> {title.upper()}" + (f" // {m.get('artist', '').upper()}" if m.get("artist") else ""))
+            elif title and title == last_title and m.get("playing") != last_play and last_play is not None:
+                emit("MEDIA RESUMED" if m.get("playing") else "MEDIA PAUSED")
+            last_title, last_play = title, m.get("playing")
+        except Exception as e:
+            agent_log(f"event watch error: {e!r}")
 
 
 # ---------- Media (Windows global media session) ----------
@@ -749,6 +938,9 @@ _u32.ToUnicodeEx.argtypes = [wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes
                              ctypes.c_int, wintypes.UINT, ctypes.c_void_p]
 _u32.GetClipboardData.restype = ctypes.c_void_p
 _k32.GetModuleHandleW.restype = wintypes.HMODULE
+_u32.UnhookWindowsHookEx.argtypes = [ctypes.c_void_p]
+_u32.PeekMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), ctypes.c_void_p, wintypes.UINT, wintypes.UINT, wintypes.UINT]
+_u32.MsgWaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD, wintypes.DWORD]
 _k32.GlobalLock.argtypes = [ctypes.c_void_p]
 _k32.GlobalLock.restype = ctypes.c_void_p
 _k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
@@ -857,13 +1049,23 @@ class KeyCapture:
             self.cond.notify_all()
 
     def _loop(self):
-        hook = _u32.SetWindowsHookExW(13, self._proc, _k32.GetModuleHandleW(None), 0)  # WH_KEYBOARD_LL
-        _keys_log("keyboard hook " + ("installed" if hook else f"FAILED (error {ctypes.get_last_error()})"))
-        if not hook:
-            return
-        msg = wintypes.MSG()
-        while _u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-            pass
+        # The hook exists only while a capture is running: every keystroke on the machine
+        # passes through a low-level hook, so it must not sit there when nobody is typing.
+        hook, msg = None, wintypes.MSG()
+        while True:
+            if self.active and (time.time() > self.deadline or _u32.GetForegroundWindow() != self.fg):
+                self.stop()
+            if self.active and not hook:
+                hook = _u32.SetWindowsHookExW(13, self._proc, _k32.GetModuleHandleW(None), 0)  # WH_KEYBOARD_LL
+                if not hook:
+                    _keys_log(f"keyboard hook FAILED (error {ctypes.get_last_error()})")
+                    self.stop()
+            elif not self.active and hook:
+                _u32.UnhookWindowsHookEx(hook)
+                hook = None
+            _u32.MsgWaitForMultipleObjects(0, None, False, 40, 0x04FF)  # QS_ALLINPUT
+            while _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):  # the hook runs in here
+                pass
 
     def _hook(self, n, wparam, lparam):
         if n < 0 or not self.active:
@@ -927,10 +1129,143 @@ class KeyCapture:
 keys = KeyCapture()
 
 
+# ---------- Mouse wheel for the wallpaper ----------
+# Wallpaper Engine forwards clicks and movement to web wallpapers but not the wheel.
+# Once the wallpaper page asks for it, the agent listens to the mouse through Raw Input
+# while the desktop is the foreground window, and reports wheel turns made with the
+# cursor over the desktop. Raw Input is only a copy delivered afterwards: unlike a hook,
+# it can never hold the cursor back, and nothing is consumed.
+class RAWINPUTHEADER(ctypes.Structure):
+    _fields_ = [("dwType", wintypes.DWORD), ("dwSize", wintypes.DWORD), ("hDevice", ctypes.c_void_p), ("wParam", wintypes.WPARAM)]
+
+
+class RAWMOUSE(ctypes.Structure):
+    _fields_ = [("usFlags", ctypes.c_ushort), ("_pad", ctypes.c_ushort), ("usButtonFlags", ctypes.c_ushort),
+                ("usButtonData", ctypes.c_ushort), ("ulRawButtons", ctypes.c_ulong), ("lLastX", ctypes.c_long),
+                ("lLastY", ctypes.c_long), ("ulExtraInformation", ctypes.c_ulong)]
+
+
+class RAWINPUT(ctypes.Structure):
+    _fields_ = [("header", RAWINPUTHEADER), ("mouse", RAWMOUSE)]
+
+
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [("usUsagePage", ctypes.c_ushort), ("usUsage", ctypes.c_ushort), ("dwFlags", wintypes.DWORD), ("hwndTarget", ctypes.c_void_p)]
+
+
+_WNDPROC = ctypes.WINFUNCTYPE(_LRESULT, ctypes.c_void_p, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class WNDCLASSW(ctypes.Structure):
+    _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", _WNDPROC), ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int),
+                ("hInstance", wintypes.HINSTANCE), ("hIcon", ctypes.c_void_p), ("hCursor", ctypes.c_void_p),
+                ("hbrBackground", ctypes.c_void_p), ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+
+
+_u32.WindowFromPoint.argtypes = [wintypes.POINT]
+_u32.WindowFromPoint.restype = ctypes.c_void_p
+_u32.DefWindowProcW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+_u32.DefWindowProcW.restype = _LRESULT
+_u32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
+_u32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, wintypes.HINSTANCE, ctypes.c_void_p]
+_u32.CreateWindowExW.restype = ctypes.c_void_p
+_u32.RegisterRawInputDevices.argtypes = [ctypes.POINTER(RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT]
+_u32.GetRawInputData.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.POINTER(wintypes.UINT), wintypes.UINT]
+_u32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+DESKTOP_SURFACES = DESKTOP_CLASSES | {"SHELLDLL_DefView", "SysListView32"}
+
+
+class WheelWatch:
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.events, self.seq = [], 0
+        self._proc = _WNDPROC(self._wndproc)  # keep a reference: Windows calls into it
+        self._thread = None
+        self._buf, self._size = RAWINPUT(), wintypes.UINT()
+        self._pt, self._cls = wintypes.POINT(), ctypes.create_unicode_buffer(64)
+        self._last = (None, False)
+
+    def ensure(self):
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._loop, daemon=True, name="wheel")
+            self._thread.start()
+
+    def _desktop_in_front(self):
+        fg = _u32.GetForegroundWindow()
+        if fg != self._last[0]:
+            self._last = (fg, bool(fg) and keys._desktop_in_front(fg))
+        return self._last[1]
+
+    def _register(self, hwnd, on):
+        dev = RAWINPUTDEVICE(1, 2, 0x100 if on else 0x1, hwnd if on else None)  # mouse; INPUTSINK / REMOVE
+        return _u32.RegisterRawInputDevices(ctypes.byref(dev), 1, ctypes.sizeof(dev))
+
+    def _loop(self):
+        hinst = _k32.GetModuleHandleW(None)
+        wc = WNDCLASSW(lpfnWndProc=self._proc, hInstance=hinst, lpszClassName="HomeAgentWheel")
+        _u32.RegisterClassW(ctypes.byref(wc))
+        hwnd = _u32.CreateWindowExW(0, "HomeAgentWheel", None, 0, 0, 0, 0, 0, ctypes.c_void_p(-3), None, hinst, None)  # HWND_MESSAGE
+        if not hwnd:
+            agent_log(f"wheel window failed (error {ctypes.get_last_error()})")
+            return
+        listening, msg = False, wintypes.MSG()
+        while True:
+            want = self._desktop_in_front()
+            if want != listening:
+                if self._register(hwnd, want):
+                    listening = want
+            _u32.MsgWaitForMultipleObjects(0, None, False, 250, 0x04FF)  # QS_ALLINPUT
+            while _u32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                _u32.DispatchMessageW(ctypes.byref(msg))
+
+    def _wndproc(self, hwnd, m, wparam, lparam):
+        if m == 0x00FF:  # WM_INPUT
+            try:
+                self._size.value = ctypes.sizeof(RAWINPUT)
+                got = _u32.GetRawInputData(lparam, 0x10000003, ctypes.byref(self._buf), ctypes.byref(self._size), ctypes.sizeof(RAWINPUTHEADER))
+                r = self._buf
+                if got != 0xFFFFFFFF and r.header.dwType == 0 and r.mouse.usButtonFlags & 0x0400:  # RIM_TYPEMOUSE, RI_MOUSE_WHEEL
+                    _u32.GetCursorPos(ctypes.byref(self._pt))
+                    _u32.GetClassNameW(_u32.WindowFromPoint(self._pt), self._cls, 64)
+                    if self._cls.value in DESKTOP_SURFACES:
+                        delta = ctypes.c_short(r.mouse.usButtonData).value
+                        with self.cond:
+                            self.seq += 1
+                            self.events = self.events[-100:] + [(self.seq, delta)]
+                            self.cond.notify_all()
+            except Exception:
+                pass
+        return _u32.DefWindowProcW(hwnd, m, wparam, lparam)
+
+    def poll(self, since, timeout=8.0):
+        self.ensure()
+        with self.cond:
+            if since < 0:
+                return [], self.seq
+            self.cond.wait_for(lambda: self.seq > since, timeout)
+            return [e for e in self.events if e[0] > since], self.seq
+
+
+wheel = WheelWatch()
+
+
 # ---------- HTTP ----------
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=WEB_DIR, **kw)
+
+    def translate_path(self, path):
+        head = urlparse(path).path.split("/")[1:2]
+        extra = EXTRA_DIRS.get(head[0]) if head else None
+        if extra and os.path.isdir(extra):
+            rest = path[len(head[0]) + 1:] or "/"
+            base, self.directory = self.directory, extra
+            try:
+                return super().translate_path(rest)
+            finally:
+                self.directory = base
+        return super().translate_path(path)
 
     def log_message(self, *a):
         pass
@@ -991,6 +1326,16 @@ class Handler(SimpleHTTPRequestHandler):
                 since = 0
             events, active = keys.poll(since)
             return self._json(200, {"events": events, "active": active})
+        if self.path.startswith("/api/wheel"):
+            # Wheel turns over the desktop, only for the agent's own page.
+            if self.headers.get("X-Home") != "1" or not self._same_origin():
+                return self.send_error(403)
+            try:
+                since = int(parse_qs(urlparse(self.path).query).get("since", ["-1"])[0])
+            except ValueError:
+                since = -1
+            events, seq = wheel.poll(since)
+            return self._json(200, {"events": events, "seq": seq})
         if self.path.startswith("/api/history"):
             # Your browsing history: only for the agent's own page and config.json "origins"
             # (not for any browser extension), and X-Home forces a CORS preflight.
@@ -998,6 +1343,14 @@ class Handler(SimpleHTTPRequestHandler):
             if self.headers.get("X-Home") != "1" or not (self._same_origin() or origin in web_origins()):
                 return self.send_error(403)
             return self._json(200, browser_history())
+        if self.path.startswith("/api/events"):
+            try:
+                since = int(parse_qs(urlparse(self.path).query).get("since", ["0"])[0])
+            except ValueError:
+                since = 0
+            with ev_lock:
+                evs = [e for e in sys_events if e[0] > since] if since else sys_events[-8:]
+                return self._json(200, {"seq": ev_seq, "events": evs})
         if self.path.startswith("/api/suggest"):
             q = parse_qs(urlparse(self.path).query).get("q", [""])[0].strip()[:200]
             return self._json(200, google_suggest(q) if q else [])
@@ -1086,6 +1439,7 @@ def run_agent():
         threading.Thread(target=sample_loop, daemon=True, name="stats").start()
         threading.Thread(target=media_poll, daemon=True, name="media").start()
         threading.Thread(target=reminder_loop, daemon=True, name="reminders").start()
+        threading.Thread(target=event_loop, daemon=True, name="events").start()
         while True:
             try:
                 server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
